@@ -7,7 +7,7 @@
 
 <template>
  <div v-if="message.content">
-   <div v-if="message.role ==='ai'" class="chat chat-start">
+   <div v-if="message.role ==='ai'" class="chat chat-start items-start">
      <div class="chat-image avatar">
        <div class="w-10 rounded-full">
          <img :src="character.photo" alt=""/>
@@ -15,7 +15,7 @@
      </div>
      <div class="chat-bubble whitespace-pre-wrap break-all">{{message.content}}</div>
    </div>
-   <div v-else class="chat chat-end">
+   <div v-else class="chat chat-end items-start">
      <div class="chat-image avatar">
        <div class="w-10 rounded-full">
          <img :src="user.photo" alt=""/>
@@ -29,5 +29,7 @@
 </template>
 
 <style scoped>
-
+.chat-image {
+  align-self: flex-start !important;
+}
 </style>

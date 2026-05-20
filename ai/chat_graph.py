@@ -93,8 +93,16 @@ class ChatGraph:
                     [fts_table],
                 )
                 if c.fetchone():
-                    # 提取中文关键词（2-4字词组优先）+ 英文词
-                    keywords = re.findall(r"[\u4e00-\u9fff]{2,4}|[a-zA-Z]{3,}", query)
+                    # 用 jieba 分词提取关键词
+                    import jieba
+
+                    keywords: list[str] = []
+                    for word in jieba.cut(query):
+                        word = word.strip()
+                        if len(word) >= 2 and re.search(r"[\u4e00-\u9fff]", word):
+                            keywords.append(word)
+                    keywords.extend(re.findall(r"[a-zA-Z]{3,}", query))
+                    keywords = list(dict.fromkeys(sorted(keywords, key=len)))
                     if keywords:
                         safe_query = " OR ".join(
                             f'"{kw}"' for kw in keywords

@@ -19,6 +19,7 @@ from ai.custom_embeddings import CustomEmbeddings
 from api.deps import get_current_user
 from api.schemas import ChatRequest
 from web.models.character import Character
+from web.models.chat_message import ChatMessage
 from web.models.friend import Friend, Message, SystemPrompt
 from ai.chat_graph import ChatGraph
 from ai.memory_update import update_memory
@@ -30,12 +31,68 @@ import pathlib
 _STORAGE_DIR = str(pathlib.Path(__file__).resolve().parent.parent / "ai" / "documents" / "lancedb_storage")
 
 
+def _extract_cjk_keywords(text: str) -> list[str]:
+    """用 jieba 分词提取中文关键词 + 英文词，用于 FTS5 关键词搜索。"""
+    import jieba
+
+    keywords: list[str] = []
+    for word in jieba.cut(text):
+        word = word.strip()
+        if len(word) >= 2 and re.search(r"[\u4e00-\u9fff]", word):
+            keywords.append(word)
+    # 英文词
+    keywords.extend(re.findall(r"[a-zA-Z]{3,}", text))
+    # 去重，短词优先
+    keywords = list(dict.fromkeys(sorted(keywords, key=len)))
+    return keywords
+
+
+def _build_context_snippets(character_id: int, matched_ids: set[int], chat_sender_name: str, char_name: str, context_window: int = 5) -> list[str]:
+    """根据匹配的 ChatMessage id 拉取上下文窗口，拼接成对话片段。"""
+    msg_indices: set[int] = set()
+    for cm in ChatMessage.objects.filter(character_id=character_id, id__in=matched_ids).values("msg_index"):
+        msg_indices.add(cm["msg_index"])
+
+    all_indices: set[int] = set()
+    for mi in msg_indices:
+        for offset in range(-context_window, context_window + 1):
+            all_indices.add(mi + offset)
+
+    context_msgs = list(
+        ChatMessage.objects.filter(
+            character_id=character_id, msg_index__in=all_indices
+        ).order_by("msg_index")[:200]
+    )
+
+    context_msgs.sort(key=lambda m: m.msg_index)
+    snippets: list[list] = []
+    current_snippet: list = []
+    last_idx: int | None = None
+    for m in context_msgs:
+        if last_idx is not None and m.msg_index - last_idx > context_window * 2:
+            if current_snippet:
+                snippets.append(current_snippet)
+            current_snippet = [m]
+        else:
+            current_snippet.append(m)
+        last_idx = m.msg_index
+    if current_snippet:
+        snippets.append(current_snippet)
+
+    result: list[str] = []
+    for snippet in snippets[:3]:
+        lines = []
+        for m in snippet:
+            if m.sender == chat_sender_name:
+                lines.append(f"[{m.timestamp}] {char_name}：{m.content}")
+            else:
+                lines.append(f"[{m.timestamp}] 对方：{m.content}")
+        result.append("\n".join(lines))
+    return result
+
+
 def _pre_search_memory(user_message: str, friend) -> str:
-    """
-    静默检索相关聊天记忆，不依赖 LLM 工具调用。
-    判断用户是否在问过去的事，如果是则自动检索并返回上下文。
-    """
-    # 检查是否有聊天记录数据
+    """静默检索相关聊天记忆，不依赖 LLM 工具调用。"""
     character = friend.character
     if not character.chat_sender_name:
         return ""
@@ -43,7 +100,6 @@ def _pre_search_memory(user_message: str, friend) -> str:
     lance_table = f"wechat_{character.id}"
     fts_table = f"chat_fts_{character.id}"
 
-    # 检查数据
     try:
         db = lancedb.connect(_STORAGE_DIR)
         if lance_table not in db.table_names():
@@ -51,46 +107,37 @@ def _pre_search_memory(user_message: str, friend) -> str:
     except Exception:
         return ""
 
-    # ── FTS5 关键词搜索 ──
-    fts_results: list[str] = []
-    keywords = re.findall(r"[\u4e00-\u9fff]{2,4}|[a-zA-Z]{3,}", user_message)
+    # ── FTS5 关键词搜索（只取 rowid） ──
+    matched_ids: set[int] = set()
+    keywords = _extract_cjk_keywords(user_message)
     with connection.cursor() as c:
-        # MATCH
         if keywords:
             safe_query = " OR ".join(f'"{kw}"' for kw in keywords)
             try:
                 c.execute(
-                    f'SELECT sender, timestamp, content FROM "{fts_table}" '
+                    f'SELECT rowid FROM "{fts_table}" '
                     f'WHERE "{fts_table}" MATCH %s ORDER BY rank LIMIT 5',
                     [safe_query],
                 )
                 for row in c.fetchall():
-                    char_name = character.name  # "赵晶莹"
-                    if row[0] == character.chat_sender_name:
-                        line = f"[{row[1]}] {char_name}：{row[2]}"
-                    else:
-                        line = f"[{row[1]}] 对方：{row[2]}"
-                    fts_results.append(line)
+                    matched_ids.add(row[0])
             except Exception:
                 pass
-        # LIKE 兜底
         for kw in keywords[:3]:
             try:
                 c.execute(
-                    f'SELECT sender, timestamp, content FROM "{fts_table}" '
+                    f'SELECT rowid FROM "{fts_table}" '
                     f'WHERE content LIKE %s LIMIT 2',
                     [f"%{kw}%"],
                 )
                 for row in c.fetchall():
-                    char_name = character.name
-                    if row[0] == character.chat_sender_name:
-                        line = f"[{row[1]}] {char_name}：{row[2]}"
-                    else:
-                        line = f"[{row[1]}] 对方：{row[2]}"
-                    if line not in fts_results:
-                        fts_results.append(line)
+                    matched_ids.add(row[0])
             except Exception:
                 pass
+
+    context_snippets = _build_context_snippets(
+        character.id, matched_ids, character.chat_sender_name, character.name
+    )
 
     # ── LanceDB 语义搜索 ──
     try:
@@ -100,9 +147,7 @@ def _pre_search_memory(user_message: str, friend) -> str:
         semantic_parts = []
         for doc in docs:
             text = doc.page_content[:500]
-            # 去掉片段编号头
             text = re.sub(r"^# .+?\n", "", text)
-            # 改写发送人为 角色名 / 对方
             cname = character.name
             sender_name = character.chat_sender_name
             text = re.sub(
@@ -120,12 +165,12 @@ def _pre_search_memory(user_message: str, friend) -> str:
     except Exception:
         semantic = ""
 
-    if not fts_results and not semantic:
+    if not context_snippets and not semantic:
         return ""
 
     parts = []
-    if fts_results:
-        parts.append("\n".join(fts_results[:8]))
+    if context_snippets:
+        parts.append("\n---\n".join(context_snippets))
     if semantic:
         parts.append(semantic)
 
@@ -139,10 +184,8 @@ def add_system_prompt(state, friend):
     msgs = state["messages"]
     user_msg = msgs[-1].content if msgs else ""
 
-    # ── 静默检索相关记忆 ──
     memory_context = _pre_search_memory(user_msg, friend)
 
-    # ── 角色设定 ──
     system_prompts = SystemPrompt.objects.filter(title="回复").order_by("order_number")
     prompt = ""
     for sp in system_prompts:
@@ -151,7 +194,6 @@ def add_system_prompt(state, friend):
     prompt += f"\n【角色性格】\n{friend.character.profile}\n"
     prompt += f"【长期记忆】\n{friend.memory}\n"
 
-    # 记忆注入 — 放在最后，优先级最高
     if memory_context:
         prompt += f"\n{memory_context}\n"
     return {"messages": [SystemMessage(prompt)] + msgs}
