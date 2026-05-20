@@ -26,17 +26,18 @@ An AI-powered character chat platform that simulates a real person's conversatio
 |------|------|
 | **后端框架** | FastAPI + Django ORM |
 | **前端** | Vue 3 + Vite + DaisyUI |
-| **AI/LLM** | DeepSeek V3.2 + LangChain + LangGraph |
+| **AI/LLM** | DeepSeek V4 Pro + LangChain + LangGraph |
+| **向量嵌入** | text-embedding-v4 |
 | **向量数据库** | LanceDB |
 | **全文搜索** | SQLite FTS5 |
-| **语音** | 阿里云 DashScope (ASR + TTS) |
+| **语音** | 阿里云 DashScope (gummy-realtime-v1 ASR + cosyvoice-v3-flash TTS) |
 | **认证** | django-rest-framework-simplejwt |
 | **包管理** | uv (Python) + npm (前端) |
 
 ## 📁 项目结构 | Project Structure
 
 ```
-zhaojingying-fastapi/
+zhaojingying-2024.4.16/
 ├── main.py                  # FastAPI 入口
 ├── django_settings.py       # Django ORM 配置
 ├── pyproject.toml           # Python 依赖
@@ -116,6 +117,7 @@ npm run build      # 生产构建 → static/frontend/
 
 | 变量 | 说明 |
 |------|------|
+| `DJANGO_SECRET_KEY` | Django 密钥（用于 session / JWT 签名） |
 | `API_KEY` | DashScope API 密钥 |
 | `API_BASE` | API 端点地址 |
 | `WSS_URL` | WebSocket 地址（语音） |
